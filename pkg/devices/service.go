@@ -22,6 +22,7 @@ type Service struct {
 	ctx     context.Context
 	cancel  context.CancelFunc
 	mu      sync.RWMutex
+	wg      sync.WaitGroup // one per handleEvents
 }
 
 type Config struct {
@@ -60,6 +61,7 @@ func (s *Service) Start(ctx context.Context) error {
 	}
 
 	s.ctx, s.cancel = context.WithCancel(ctx)
+	runCtx := s.ctx
 
 	for _, src := range s.sources {
 		eventCh, err := src.Start(s.ctx)
@@ -70,7 +72,7 @@ func (s *Service) Start(ctx context.Context) error {
 			})
 			continue
 		}
-		go s.handleEvents(src.Kind(), eventCh)
+		s.wg.Go(func() { s.handleEvents(runCtx, src.Kind(), eventCh) })
 		logger.InfoCF("devices", "Device source started", map[string]any{
 			"kind": src.Kind(),
 		})
@@ -82,8 +84,6 @@ func (s *Service) Start(ctx context.Context) error {
 
 func (s *Service) Stop() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	if s.cancel != nil {
 		s.cancel()
 		s.cancel = nil
@@ -92,20 +92,61 @@ func (s *Service) Stop() {
 	for _, src := range s.sources {
 		src.Stop()
 	}
+	s.mu.Unlock()
+
+	s.wg.Wait() // without mu, which sendNotification needs to finish
 
 	logger.InfoC("devices", "Device event service stopped")
 }
 
-func (s *Service) handleEvents(kind events.Kind, eventCh <-chan *events.DeviceEvent) {
-	for ev := range eventCh {
-		if ev == nil {
-			continue
+func (s *Service) handleEvents(ctx context.Context, kind events.Kind, eventCh <-chan *events.DeviceEvent) {
+	hold := holdback{}
+	for {
+		var due <-chan time.Time
+		if at, ok := hold.nextDue(); ok {
+			due = time.After(time.Until(at))
+		} else if eventCh == nil {
+			return
 		}
-		s.sendNotification(ev)
+
+		select {
+		case ev, ok := <-eventCh:
+			if !ok {
+				eventCh = nil // the source died, but what it reported still goes out
+				continue
+			}
+			if ev == nil {
+				continue
+			}
+			sendNow := hold.admit(ev, time.Now())
+			logger.InfoCF("devices", "Device event", map[string]any{
+				"kind":   ev.Kind,
+				"action": ev.Action,
+				"device": deviceName(ev),
+				"held":   !sendNow,
+			})
+			if sendNow {
+				s.sendNotification(ev.FormatMessage())
+			}
+		case <-due:
+			if summary := hold.takeDue(time.Now()); summary != "" {
+				s.sendNotification(summary)
+			}
+		case <-ctx.Done():
+			// Only the log gets these. A shutdown closes the channels before it
+			// stops this service, so there is nothing left to send them on.
+			if summary := hold.takeAll(time.Now()); summary != "" {
+				logger.WarnCF("devices", "Stopping with device events held back", map[string]any{
+					"kind":    kind,
+					"summary": summary,
+				})
+			}
+			return
+		}
 	}
 }
 
-func (s *Service) sendNotification(ev *events.DeviceEvent) {
+func (s *Service) sendNotification(msg string) {
 	s.mu.RLock()
 	msgBus := s.bus
 	s.mu.RUnlock()
@@ -117,7 +158,7 @@ func (s *Service) sendNotification(ev *events.DeviceEvent) {
 	lastChannel := s.state.GetLastChannel()
 	if lastChannel == "" {
 		logger.DebugCF("devices", "No last channel, skipping notification", map[string]any{
-			"event": ev.FormatMessage(),
+			"event": msg,
 		})
 		return
 	}
@@ -127,18 +168,21 @@ func (s *Service) sendNotification(ev *events.DeviceEvent) {
 		return
 	}
 
-	msg := ev.FormatMessage()
 	pubCtx, pubCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer pubCancel()
-	msgBus.PublishOutbound(pubCtx, bus.OutboundMessage{
+	if err := msgBus.PublishOutbound(pubCtx, bus.OutboundMessage{
 		Context: bus.NewOutboundContext(platform, userID, ""),
 		Content: msg,
-	})
+	}); err != nil {
+		logger.WarnCF("devices", "Device notification not sent", map[string]any{
+			"error":   err.Error(),
+			"message": msg,
+		})
+		return
+	}
 
 	logger.InfoCF("devices", "Device notification sent", map[string]any{
-		"kind":   ev.Kind,
-		"action": ev.Action,
-		"to":     platform,
+		"to": platform,
 	})
 }
 

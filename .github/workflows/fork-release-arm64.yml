@@ -28,7 +28,7 @@ jobs:
       - name: Test changed packages (fast feedback)
         run: |
           set -e
-          go test ./pkg/config/ ./pkg/mcp/ ./pkg/tools/ ./pkg/providers/openai_compat/
+          go test ./pkg/config/ ./pkg/mcp/ ./pkg/tools/ ./pkg/providers/openai_compat/ ./pkg/devices/...
 
       - name: Build arm64 binary
         run: |
